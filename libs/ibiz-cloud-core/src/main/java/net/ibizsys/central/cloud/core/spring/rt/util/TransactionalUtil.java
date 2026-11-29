@@ -147,8 +147,13 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	        platformTransactionManager.commit(transactionStatus);
 	        return obj;
 	    } catch (Throwable e) {
-	        if (transactionStatus != null)
-	            platformTransactionManager.rollback(transactionStatus);
+	        if (transactionStatus != null && !transactionStatus.isCompleted()) {
+	            try {
+	                platformTransactionManager.rollback(transactionStatus);
+	            } catch (Throwable rollbackFailure) {
+	                if (rollbackFailure != e) e.addSuppressed(rollbackFailure);
+	            }
+	        }
 	        throw e;
 	    }
 	}
