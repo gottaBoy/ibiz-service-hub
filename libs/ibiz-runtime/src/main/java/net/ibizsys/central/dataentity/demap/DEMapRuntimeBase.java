@@ -41,6 +41,9 @@ import net.ibizsys.runtime.dataentity.DataEntityRuntimeException;
 import net.ibizsys.runtime.dataentity.IDataEntityRuntimeContext;
 import net.ibizsys.runtime.dataentity.action.IDEScriptLogicRuntime;
 import net.ibizsys.runtime.util.Conditions;
+import net.ibizsys.runtime.util.ErrorException;
+import net.ibizsys.runtime.util.Errors;
+import net.ibizsys.runtime.util.ExceptionUtils;
 import net.ibizsys.runtime.util.ISearchCond;
 import net.ibizsys.runtime.util.ISearchCustomCond;
 import net.ibizsys.runtime.util.ISearchFieldCond;
@@ -894,7 +897,20 @@ public abstract class DEMapRuntimeBase extends DataEntityModelRuntimeBase implem
 		}
 		catch (Throwable ex) {
 			log.debug(String.format("执行映射实体行为发生异常，%1$s", ex.getMessage()));
-			throw new DataEntityRuntimeException(this.getDataEntityRuntimeBase(), this, String.format("执行映射实体行为发生异常，%1$s", ex.getMessage()), ex);
+			int nErrorCode = Errors.INTERNALERROR;
+			Throwable cause = ExceptionUtils.unwrapThrowable(ex);
+			if(cause instanceof DataEntityRuntimeException) {
+				DataEntityRuntimeException dataEntityRuntimeException = (DataEntityRuntimeException)cause;
+				int nCauseErrorCode = dataEntityRuntimeException.getErrorCode();
+				if((nCauseErrorCode == Errors.INVALIDDATA || nCauseErrorCode == Errors.ACCESSDENY)
+						&& dataEntityRuntimeException.getDataEntityRuntime() == this.getDstDataEntityRuntime()) {
+					nErrorCode = nCauseErrorCode;
+				}
+			}
+			else if(cause instanceof ErrorException && ((ErrorException)cause).getErrorCode() == Errors.ACCESSDENY) {
+				nErrorCode = Errors.ACCESSDENY;
+			}
+			throw new DataEntityRuntimeException(this.getDataEntityRuntimeBase(), this, String.format("执行映射实体行为发生异常，%1$s", ex.getMessage()), nErrorCode, ex);
 		}
 	}
 
