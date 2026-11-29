@@ -5,6 +5,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 import org.springframework.util.Assert;
+import org.springframework.util.ClassUtils;
+import org.springframework.util.ReflectionUtils;
 import org.springframework.util.StringUtils;
 
 import net.ibizsys.runtime.IDynaInstRuntime;
@@ -123,6 +125,19 @@ public class ActionSession {
 	
 	public ActionSession(){
 		
+	}
+
+	ActionSession(ActionSession parent) {
+		this.nLevel = parent.getLevel() + 1;
+		this.iUserContext = parent.getUserContext();
+		this.iAppContext = AppContext.newInstance(parent.getAppContext());
+		this.iDynaInstRuntime = parent.getDynaInstRuntime();
+		this.strGlobalSessionId = parent.getGlobalSessionId();
+		this.strDefaultDynaInstId = parent.getDefaultDynaInstId();
+		if (parent.getEnvEntity(false) != null) {
+			this.envEntity = new SimpleEntity();
+			parent.getEnvEntity(false).copyTo(this.envEntity);
+		}
 	}
 	
 //	protected ActionSession(ActionSession parentActionSession,int nLevel){
@@ -817,6 +832,14 @@ public class ActionSession {
 		
 		this.asFutureActionList.add(iASFutureAction);
 	}
+
+	void deferFutureActionsTo(ActionSession parent) {
+		if (this.asFutureActionList == null) return;
+		for (IASFutureAction action : this.asFutureActionList) {
+			parent.registerFutureAction(action);
+		}
+		this.asFutureActionList = null;
+	}
 	
 	
 //	private List<IASFutureAction> getFutureActionList() {
@@ -1034,6 +1057,41 @@ public class ActionSession {
 	public Object execute(IDataEntityRuntime iDataEntityRuntime, IAction iAction, Object[] args, int nPropagation) throws Throwable{
 		return this.execute(iDataEntityRuntime, iAction, args, nPropagation, ITransactionalUtil.ISOLATION_DEFAULT);
 	}
+
+	private static void observeTransactionCommit(boolean[] committed) {
+		// spring-tx is optional for ibiz-runtime; observe completion when it is available.
+		ClassLoader loader = ActionSession.class.getClassLoader();
+		String managerName = "org.springframework.transaction.support.TransactionSynchronizationManager";
+		if (!ClassUtils.isPresent(managerName, loader)) return;
+		Class<?> manager = ClassUtils.resolveClassName(managerName, loader);
+		if (!Boolean.TRUE.equals(ReflectionUtils.invokeMethod(
+				ReflectionUtils.findMethod(manager, "isSynchronizationActive"), null))) return;
+		Class<?> synchronization = ClassUtils.resolveClassName(
+				"org.springframework.transaction.support.TransactionSynchronization", loader);
+		Object committedStatus = ReflectionUtils.getField(
+				ReflectionUtils.findField(synchronization, "STATUS_COMMITTED"), null);
+		Object observer = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] { synchronization },
+				(proxy, method, arguments) -> {
+					switch (method.getName()) {
+					case "afterCompletion":
+						committed[0] = committedStatus.equals(arguments[0]);
+						return null;
+					case "getOrder":
+						return Integer.MAX_VALUE;
+					case "equals":
+						return proxy == arguments[0];
+					case "hashCode":
+						return System.identityHashCode(proxy);
+					case "toString":
+						return "ActionSession transaction completion observer";
+					default:
+						return null;
+					}
+				});
+		ReflectionUtils.invokeMethod(
+				ReflectionUtils.findMethod(manager, "registerSynchronization", synchronization), null, observer);
+	}
+
 	/**
 	 * 执行行为
 	 * 
@@ -1103,15 +1161,27 @@ public class ActionSession {
 					this.setInTransaction(true);
 					this.setTransactionDataEntityRuntime(iDataEntityRuntime);
 					try {
-						Object objRet = iTransactionalUtil.required_new(iAction, args, isolation);
+						Object objRet;
+						boolean[] committed = { false };
+						try {
+							objRet = iTransactionalUtil.required_new(actionArgs -> {
+								observeTransactionCommit(committed);
+								return iAction.execute(actionArgs);
+							}, args, isolation);
+						} catch (Throwable ex) {
+							try {
+								// afterCommit can fail after the database has already committed.
+								this.executeFutureActions(committed[0]);
+							} catch (Throwable completionFailure) {
+								if (completionFailure != ex) ex.addSuppressed(completionFailure);
+							}
+							throw ex;
+						}
 						this.executeFutureActions(true);
-						this.asFutureActionList = lastASFutureActionList;
 						return objRet;
 					}
-					catch(Throwable ex) {
-						this.executeFutureActions(false);
+					finally {
 						this.asFutureActionList = lastASFutureActionList;
-						throw ex;
 					}
 					
 				case ITransactionalUtil.PROPAGATION_SUPPORTS:
