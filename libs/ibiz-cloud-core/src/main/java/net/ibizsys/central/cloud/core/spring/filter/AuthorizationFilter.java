@@ -14,6 +14,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import net.ibizsys.central.cloud.core.IServiceHub;
 import net.ibizsys.central.cloud.core.servlet.IServiceHubFilter;
+import net.ibizsys.runtime.util.ActionSessionManager;
 
 @Component
 public class AuthorizationFilter extends OncePerRequestFilter {
@@ -36,13 +37,29 @@ public class AuthorizationFilter extends OncePerRequestFilter {
 
 	@Override
 	protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain) throws ServletException, IOException {
-		if (this.iServiceHubFilter != null) {
-			if(!this.iServiceHubFilter.doFilter(request, response)) {
-				return;
+		ActionSessionManager.clearThreadState();
+		try {
+			boolean redispatch = request != null
+					&& request.getDispatcherType() != javax.servlet.DispatcherType.REQUEST;
+			if (!redispatch && this.iServiceHubFilter != null) {
+				if(!this.iServiceHubFilter.doFilter(request, response)) {
+					return;
+				}
 			}
+			chain.doFilter(request, response);
+		} finally {
+			ActionSessionManager.clearThreadState();
 		}
+	}
 
-		chain.doFilter(request, response);
+	@Override
+	protected boolean shouldNotFilterAsyncDispatch() {
+		return false;
+	}
+
+	@Override
+	protected boolean shouldNotFilterErrorDispatch() {
+		return false;
 	}
 
 }
