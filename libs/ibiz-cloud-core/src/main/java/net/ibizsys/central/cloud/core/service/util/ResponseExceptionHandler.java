@@ -105,7 +105,7 @@ public class ResponseExceptionHandler implements IResponseExceptionHandler {
 		
 		ObjectNode out = JsonUtils.createObjectNode();
 		out.put("type", "SystemGatewayException");
-		out.put("code", Errors.INTERNALERROR);
+		out.put("code", systemGatewayException.getErrorCode());
 		out.put("message", systemGatewayException.getMessage());
 		return getResponseEntity(out);
 	}
