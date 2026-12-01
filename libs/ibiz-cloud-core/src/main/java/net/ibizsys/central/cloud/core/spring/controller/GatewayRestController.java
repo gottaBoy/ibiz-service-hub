@@ -59,6 +59,9 @@ public class GatewayRestController {
 			return ResponseEntity.status(HttpStatus.OK).body(obj);
 		} catch (Throwable e) {
 			log.error(e.getMessage(), e);
+			if (e instanceof SystemGatewayException) {
+				throw (SystemGatewayException)e;
+			}
 			throw new SystemGatewayException(this.systemGateway, String.format("调用系统DevOps操作接口发生异常，%s", e.getMessage()), e);
 		}
 	}
