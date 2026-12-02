@@ -338,7 +338,7 @@ implements ISystemAccessManager {
             return psDevUser;
         }
         log.error((Object)String.format("\u65e0\u6cd5\u83b7\u53d6\u5f53\u524d\u7528\u6237[%s@%s]\u7ed1\u5b9a\u5f00\u53d1\u7528\u6237", iAuthenticationUser.getLoginname(), iEmployeeContext.getTenant()));
-        throw new Exception(String.format("\u65e0\u6cd5\u83b7\u53d6\u5f53\u524d\u7528\u6237\u7ed1\u5b9a\u5f00\u53d1\u7528\u6237", new Object[0]));
+        throw new SystemRuntimeException(this.getSystemRuntime(), "zh".equals(org.springframework.context.i18n.LocaleContextHolder.getLocale().getLanguage()) ? "\u5f53\u524d\u8d26\u53f7\u672a\u7ed1\u5b9a\u5f00\u53d1\u7528\u6237" : "The authenticated account has no current developer identity", Errors.ACCESSDENY);
     }
 
     @Override
