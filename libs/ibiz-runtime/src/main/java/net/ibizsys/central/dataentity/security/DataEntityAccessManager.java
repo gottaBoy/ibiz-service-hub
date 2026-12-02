@@ -227,6 +227,9 @@ public class DataEntityAccessManager implements IDataEntityAccessManager {
 				if (parentDataEntityRuntime != null) {
 					iPSDEOPPriv = this.getPSDEOPPriv(parentDataEntityRuntime, strAccessAction, true);
 					if (iPSDEOPPriv != null) {
+						if (!parentDataEntityRuntime.getDataEntityAccessManager().testDataAccessActionIf(iUserContext, strParentKey, iPSDEOPPriv.getMapPSDEOPPrivName())) {
+							return false;
+						}
 						// 指定权限映射
 						if (ObjectUtils.isEmpty(objKey)) {
 							if (inputEntityDTO == null) {
@@ -251,10 +254,6 @@ public class DataEntityAccessManager implements IDataEntityAccessManager {
 							iEntityDTO = getSimpleEntity(iPSDEOPPriv.getMapPSDERMust(), strParentKey, objKey);
 						}
 
-						if(!parentDataEntityRuntime.getDataEntityAccessManager().testDataAccessActionIf(iUserContext, strParentKey, iPSDEOPPriv.getMapPSDEOPPrivName())) {
-							return false;
-						}
-						
 						//跳出进行主状态等控制
 						break;
 					}
@@ -319,6 +318,9 @@ public class DataEntityAccessManager implements IDataEntityAccessManager {
 				} else {
 					masterPSDERBase = this.getDataEntityRuntime().getMasterPSDER(parentDataEntityRuntime.getId(), false);
 				}
+				if (!parentDataEntityRuntime.getDataEntityAccessManager().testDataAccessActionIf(iUserContext, strParentKey, strAction)) {
+					return false;
+				}
 				if (ObjectUtils.isEmpty(objKey)) {
 					if (inputEntityDTO == null) {
 						throw new DataEntityRuntimeException(this.getDataEntityRuntime(), "未指定传入数据对象", Errors.ACCESSDENY);
@@ -341,9 +343,6 @@ public class DataEntityAccessManager implements IDataEntityAccessManager {
 					iEntityDTO = getSimpleEntity(masterPSDERBase, strParentKey, objKey);
 				}
 				
-				if(!parentDataEntityRuntime.getDataEntityAccessManager().testDataAccessActionIf(iUserContext, strParentKey, strAction)) {
-					return false;
-				}
 				//跳出进行主状态等控制
 				break;
 			default:
@@ -525,7 +524,8 @@ public class DataEntityAccessManager implements IDataEntityAccessManager {
 
 		List<IEntityDTO> iEntityDTO = this.getDataEntityRuntime().selectSimple(iSearchContextDTO);
 		if (iEntityDTO == null || iEntityDTO.size() == 0) {
-			throw new DataEntityRuntimeException(this.getDataEntityRuntime(), String.format("指定数据不存在"), Errors.ACCESSDENY);
+			// Callers authorize the parent before resolving a record inside its scope.
+			throw new DataEntityRuntimeException(this.getDataEntityRuntime(), String.format("指定数据不存在"), Errors.INVALIDDATA);
 		}
 		return iEntityDTO.get(0);
 	}
