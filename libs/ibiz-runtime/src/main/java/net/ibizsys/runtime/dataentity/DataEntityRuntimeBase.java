@@ -4036,7 +4036,9 @@ public abstract class DataEntityRuntimeBase extends DataEntityUtilRuntimeBase im
 			objKey = arg0;
 		}
 
-		minorDataEntityRuntime.removeByForeignKey(iPSDER1N.getPSPickupDEField(), objKey, iPSDER1N);
+		try (CascadeRemoveContext.Scope scope = CascadeRemoveContext.open(this, objKey, iPSDER1N, minorDataEntityRuntime)) {
+			minorDataEntityRuntime.removeByForeignKey(iPSDER1N.getPSPickupDEField(), objKey, iPSDER1N);
+		}
 	}
 
 	/**
@@ -4069,7 +4071,9 @@ public abstract class DataEntityRuntimeBase extends DataEntityUtilRuntimeBase im
 			objKey = arg0;
 		}
 
-		minorDataEntityRuntime.removeByForeignKey(iPSDERCustom.getPickupPSDEField(), objKey, iPSDERCustom);
+		try (CascadeRemoveContext.Scope scope = CascadeRemoveContext.open(this, objKey, iPSDERCustom, minorDataEntityRuntime)) {
+			minorDataEntityRuntime.removeByForeignKey(iPSDERCustom.getPickupPSDEField(), objKey, iPSDERCustom);
+		}
 	}
 
 	/**
