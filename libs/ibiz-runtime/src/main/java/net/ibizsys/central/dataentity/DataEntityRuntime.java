@@ -10436,11 +10436,17 @@ public class DataEntityRuntime extends DataEntityRuntimeBase implements IDataEnt
 			actionSession.setUserContext(this.getUserContext());
 		}
 
+		ActionSessionBackup backup = actionSession.backup();
+		boolean bDataSourcePushed = false;
+		boolean bTransactionStarted = false;
+		boolean bLogStarted = false;
+		Throwable failure = null;
+		Object objRet = null;
 		try {
 			this.pushDataSource();
+			bDataSourcePushed = true;
 			ActionSessionManager.beginTrans();
-			// 备份会话的动态实例运行时
-			ActionSessionBackup backup = actionSession.backup();
+			bTransactionStarted = true;
 			actionSession.setSessionId(KeyValueUtils.genGuidEx());
 
 			String strActionName = null;
@@ -10451,36 +10457,45 @@ public class DataEntityRuntime extends DataEntityRuntimeBase implements IDataEnt
 			}
 
 			actionSession.beginLog(this.getName(), strActionName);
+			bLogStarted = true;
 
-			Object objRet = this.onExecute(iAction, args, null, null, -1, null, ITransactionalUtil.PROPAGATION_UNKNOWN);
-
-			// 恢复会话的动态实例运行时
-			actionSession.restore(backup);
-			actionSession.endLog(null);
-			if (bOpenActionSession) {
-				ActionSessionManager.closeSession(false);
-			}
-
-			return objRet;
-
+			objRet = this.onExecute(iAction, args, null, null, -1, null, ITransactionalUtil.PROPAGATION_UNKNOWN);
 		} catch (Throwable ex) {
-			ex = ExceptionUtils.unwrapThrowable(ex);
-			actionSession.setDynaInstRuntime(null);
-			actionSession.setChildDynaInstRuntime(null);
-			if (bOpenActionSession) {
-				actionSession.endLog(ex.getMessage(), true, ex);
-				ActionSessionManager.closeSession(false);
-			}
-			throw ex;
+			failure = ExceptionUtils.unwrapThrowable(ex);
 		} finally {
+			actionSession.restore(backup);
 			try {
-				ActionSessionManager.rollbackTrans();
+				if (bLogStarted) {
+					if (failure == null) actionSession.endLog(null);
+					else actionSession.endLog(failure.getMessage(), true, failure);
+				}
+			} catch (Throwable ex) {
+				if (failure == null) failure = ex;
+				else if (failure != ex) failure.addSuppressed(ex);
 			}
-			catch(Throwable ex) {
-				log.error(ex);
+			try {
+				if (bOpenActionSession && ActionSessionManager.getCurrentSession() == actionSession) {
+					ActionSessionManager.closeSession(false);
+				}
+			} catch (Throwable ex) {
+				if (failure == null) failure = ex;
+				else if (failure != ex) failure.addSuppressed(ex);
 			}
-			this.pollDataSource();
+			try {
+				if (bTransactionStarted) ActionSessionManager.rollbackTrans();
+			} catch (Throwable ex) {
+				if (failure == null) failure = ex;
+				else if (failure != ex) failure.addSuppressed(ex);
+			}
+			try {
+				if (bDataSourcePushed) this.pollDataSource();
+			} catch (Throwable ex) {
+				if (failure == null) failure = ex;
+				else if (failure != ex) failure.addSuppressed(ex);
+			}
 		}
+		if (failure != null) throw failure;
+		return objRet;
 	}
 
 	@Override
