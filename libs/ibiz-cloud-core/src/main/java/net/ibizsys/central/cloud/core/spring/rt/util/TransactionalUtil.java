@@ -4,6 +4,9 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Collections;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 
 import javax.annotation.PostConstruct;
 
@@ -18,6 +21,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.DefaultTransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.ReflectionUtils;
 
@@ -42,6 +46,8 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 
 	private static final ThreadLocal<Deque<TransactionContext>> transactionStack = new ThreadLocal<>();
 	private static final ThreadLocal<Deque<AutomaticTransaction>> automaticTransactions = new ThreadLocal<>();
+	private static final ThreadLocal<Deque<RequestTransactionScope>> requestScopes = new ThreadLocal<>();
+	private static final ThreadLocal<RequestTransactionScope> contaminatedRequest = new ThreadLocal<>();
 
 	private static final class AutomaticTransaction {
 	    final PlatformTransactionManager manager;
@@ -61,10 +67,203 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	    final TransactionStatus status;
 	    final PlatformTransactionManager manager;
 	    boolean completing;
-	    TransactionContext(TransactionStatus status, PlatformTransactionManager manager) {
+	    final RequestTransactionScope requestScope;
+	    final TransactionBoundary beforeBegin;
+	    final Object resource;
+	    int completionOutcome = -1;
+	    TransactionContext(TransactionStatus status, PlatformTransactionManager manager,
+	            RequestTransactionScope requestScope, TransactionBoundary beforeBegin) {
 	        this.status = status;
 	        this.manager = manager;
+	        this.requestScope = requestScope;
+	        this.beforeBegin = beforeBegin;
+	        Object key = jdbcResource(manager);
+	        this.resource = key == null ? null : TransactionSynchronizationManager.getResource(key);
 	    }
+	}
+
+	private static final class TransactionBoundary {
+	    final List<TransactionContext> contexts;
+	    final List<Boolean> rollbackOnly = new ArrayList<>();
+	    final Map<Object, Object> resources = new HashMap<>(TransactionSynchronizationManager.getResourceMap());
+	    final Map<Object, Boolean> resourceRollbackOnly = new HashMap<>();
+	    final boolean active = TransactionSynchronizationManager.isActualTransactionActive();
+	    final boolean synchronizedTransaction = TransactionSynchronizationManager.isSynchronizationActive();
+
+	    TransactionBoundary() {
+	        Deque<TransactionContext> stack = transactionStack.get();
+	        this.contexts = stack == null ? Collections.emptyList() : new ArrayList<>(stack);
+	        for (TransactionContext context : this.contexts) this.rollbackOnly.add(context.status.isRollbackOnly());
+	        for (Map.Entry<Object, Object> entry : this.resources.entrySet()) {
+	            java.lang.reflect.Method method = ReflectionUtils.findMethod(entry.getValue().getClass(), "isRollbackOnly");
+	            if (method != null) this.resourceRollbackOnly.put(entry.getKey(),
+	                    (Boolean)ReflectionUtils.invokeMethod(method, entry.getValue()));
+	        }
+	    }
+
+	    void validate() {
+	        validate(true);
+	    }
+
+	    void validateAncestry() {
+	        Deque<TransactionContext> stack = transactionStack.get();
+	        List<TransactionContext> current = stack == null ? Collections.emptyList() : new ArrayList<>(stack);
+	        if (current.size() < this.contexts.size()) throw requestViolation("entry manual ancestry was removed");
+	        int offset = current.size() - this.contexts.size();
+	        for (int index = 0; index < this.contexts.size(); index++) {
+	            if (current.get(offset + index) != this.contexts.get(index)
+	                    || this.contexts.get(index).status.isCompleted()) {
+	                throw requestViolation("entry manual ancestry was replaced or completed");
+	            }
+	        }
+	    }
+
+	    void validate(boolean checkRollbackOnly) {
+	        Deque<TransactionContext> stack = transactionStack.get();
+	        List<TransactionContext> current = stack == null ? Collections.emptyList() : new ArrayList<>(stack);
+	        if (current.size() != this.contexts.size()) throw requestViolation("manual ancestry changed");
+	        for (int index = 0; index < current.size(); index++) {
+	            TransactionContext context = current.get(index);
+	            if (context != this.contexts.get(index) || context.status.isCompleted()
+	                    || (checkRollbackOnly && context.status.isRollbackOnly() != this.rollbackOnly.get(index))) {
+	                throw requestViolation("inherited manual owner changed");
+	            }
+	        }
+	        Map<Object, Object> bound = TransactionSynchronizationManager.getResourceMap();
+	        if (bound.size() != this.resources.size()) throw requestViolation("resource boundary changed");
+	        for (Map.Entry<Object, Object> entry : this.resources.entrySet()) {
+	            if (bound.get(entry.getKey()) != entry.getValue()) throw requestViolation("resource identity changed");
+	            if (checkRollbackOnly && this.resourceRollbackOnly.containsKey(entry.getKey())) {
+	                java.lang.reflect.Method method = ReflectionUtils.findMethod(entry.getValue().getClass(), "isRollbackOnly");
+	                if (!this.resourceRollbackOnly.get(entry.getKey()).equals(
+	                        ReflectionUtils.invokeMethod(method, entry.getValue()))) {
+	                    throw requestViolation("inherited resource rollback-only flag changed");
+	                }
+	            }
+	        }
+	        if (this.active != TransactionSynchronizationManager.isActualTransactionActive()
+	                || this.synchronizedTransaction != TransactionSynchronizationManager.isSynchronizationActive()) {
+	            throw requestViolation("physical transaction boundary changed");
+	        }
+	    }
+	}
+
+	private static final class RequestTransactionScope {
+	    final TransactionalUtil utility;
+	    final PlatformTransactionManager manager;
+	    final Thread thread = Thread.currentThread();
+	    final RequestTransactionScope parent;
+	    final TransactionBoundary entry = new TransactionBoundary();
+	    boolean closing;
+	    boolean closed;
+
+	    RequestTransactionScope(TransactionalUtil utility, PlatformTransactionManager manager, RequestTransactionScope parent) {
+	        this.utility = utility;
+	        this.manager = manager;
+	        this.parent = parent;
+	    }
+	}
+
+	private static IllegalTransactionStateException requestViolation(String reason) {
+	    return new IllegalTransactionStateException("A03: request transaction ownership violation: " + reason);
+	}
+
+	private static RequestTransactionScope currentRequestScope() {
+	    Deque<RequestTransactionScope> stack = requestScopes.get();
+	    return stack == null ? null : stack.peek();
+	}
+
+	private void validateRequestScope(RequestTransactionScope scope) {
+	    if (contaminatedRequest.get() != null) throw requestViolation("worker requires explicit recovery");
+	    if (scope.utility != this || ActionSessionManager.getTransactionalUtil() != this
+	            || scope.manager != getRealPlatformTransactionManager() || scope.thread != Thread.currentThread()
+	            || scope.closed || currentRequestScope() != scope) {
+	        throw requestViolation("utility, configured manager, thread or current marker mismatch");
+	    }
+	}
+
+	/**
+	 * Begin a same-thread dispatch boundary; inherited transactions remain caller-owned.
+	 */
+	public Object openRequestTransactionScope() {
+	    if (contaminatedRequest.get() != null) throw requestViolation("worker requires explicit recovery");
+	    PlatformTransactionManager manager = getRealPlatformTransactionManager();
+	    if (ActionSessionManager.getTransactionalUtil() != this) throw requestViolation("configured utility mismatch");
+	    RequestTransactionScope parent = currentRequestScope();
+	    if (parent != null) {
+	        validateRequestScope(parent);
+	        if (parent.closing) throw requestViolation("dispatch entered during completion");
+	    }
+	    Deque<TransactionContext> manual = transactionStack.get();
+	    if (manual != null) for (TransactionContext context : manual) {
+	        if (context.requestScope != null && context.requestScope.closed) {
+	            throw requestViolation("leftover context belongs to a closed request");
+	        }
+	    }
+	    validateOwner(manager);
+	    RequestTransactionScope scope = new RequestTransactionScope(this, manager, parent);
+	    Deque<RequestTransactionScope> stack = requestScopes.get();
+	    if (stack == null) {
+	        stack = new ArrayDeque<>();
+	        requestScopes.set(stack);
+	    }
+	    stack.push(scope);
+	    return scope;
+	}
+
+	/**
+	 * Roll back only contexts born in this dispatch, preserving its entry owner.
+	 */
+	public void closeRequestTransactionScope(Object marker) throws Throwable {
+	    if (!(marker instanceof RequestTransactionScope)) throw requestViolation("invalid marker");
+	    RequestTransactionScope scope = (RequestTransactionScope)marker;
+	    if (scope.utility != this || scope.thread != Thread.currentThread() || currentRequestScope() != scope
+	            || scope.closed || scope.closing) throw requestViolation("non-current marker");
+	    Throwable failure = null;
+	    try {
+	        validateRequestScope(scope);
+	        scope.closing = true;
+	        TransactionContext entry = scope.entry.contexts.isEmpty() ? null : scope.entry.contexts.get(0);
+	        while (currentManual() != entry) {
+	            scope.entry.validateAncestry();
+	            TransactionContext context = currentManual();
+	            if (context == null || context.requestScope != scope || context.beforeBegin == null) {
+	                throw requestViolation("current context was not born in this dispatch");
+	            }
+	            Throwable rollbackFailure = null;
+	            try {
+	                completeManual(false);
+	            } catch (Throwable ex) {
+	                rollbackFailure = ex;
+	            }
+	            if (currentManual() == context || !context.status.isCompleted() || context.completionOutcome != 1) {
+	                if (rollbackFailure != null) throw rollbackFailure;
+	                throw requestViolation("rollback was refused or physical outcome is unknown");
+	            }
+	            if (rollbackFailure != null) {
+	                if (failure == null) failure = rollbackFailure;
+	                else addSuppressedOnce(failure, rollbackFailure);
+	            }
+	            context.beforeBegin.validate();
+	        }
+	        scope.entry.validate(false);
+	    } catch (Throwable ex) {
+	        contaminatedRequest.set(scope);
+	        if (failure == null) failure = ex;
+	        else addSuppressedOnce(failure, ex);
+	    } finally {
+	        scope.closed = true;
+	        Deque<RequestTransactionScope> stack = requestScopes.get();
+	        stack.pop();
+	        if (stack.isEmpty()) requestScopes.remove();
+	    }
+	    if (failure != null) throw failure;
+	}
+
+	private static void addSuppressedOnce(Throwable primary, Throwable secondary) {
+	    if (primary == secondary) return;
+	    for (Throwable existing : primary.getSuppressed()) if (existing == secondary) return;
+	    primary.addSuppressed(secondary);
 	}
 
 	@PostConstruct
@@ -334,6 +533,16 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	@Override
 	public void begin(int propagation, int isolation) throws Throwable {
 	    PlatformTransactionManager tm = getRealPlatformTransactionManager();
+	    if (contaminatedRequest.get() != null) throw requestViolation("worker requires explicit recovery");
+	    RequestTransactionScope request = currentRequestScope();
+	    if (request != null) {
+	        validateRequestScope(request);
+	        if (request.closing) throw requestViolation("manual begin during request cleanup");
+	        if ((propagation == PROPAGATION_REQUIRED || propagation == PROPAGATION_MANDATORY)
+	                && TransactionSynchronizationManager.isActualTransactionActive()) {
+	            throw requestViolation("manual participation inside a request requires an independent REQUIRES_NEW owner");
+	        }
+	    }
 	    Deque<AutomaticTransaction> calls = automaticTransactions.get();
 	    if (calls != null && !calls.isEmpty()) {
 	        throw new IllegalTransactionStateException("A03: manual begin inside an automatic invocation is not supported");
@@ -353,13 +562,14 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	    if (stack != null && !stack.isEmpty() && propagation != PROPAGATION_REQUIRES_NEW) {
 	        throw new IllegalTransactionStateException("A03: nested manual begin requires REQUIRES_NEW");
 	    }
+	    TransactionBoundary before = request == null ? null : new TransactionBoundary();
 	    TransactionDefinition def = getTransactionDefinition(propagation, isolation);
 	    TransactionStatus status = tm.getTransaction(def);
 	    if (stack == null) {
 	        stack = new ArrayDeque<>();
 	        transactionStack.set(stack);
 	    }
-	    stack.push(new TransactionContext(status, tm));
+	    stack.push(new TransactionContext(status, tm, request, before));
 	}
 
 	@Override
@@ -382,8 +592,25 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	        throw new IllegalStateException("没有正在进行的事务");
 	    }
 	    TransactionContext ctx = stack.peek();
+	    RequestTransactionScope request = currentRequestScope();
+	    if (request != null) {
+	        validateRequestScope(request);
+	        if (ctx.requestScope != request) throw requestViolation("manual completion cannot finish an inherited owner");
+	        Object key = jdbcResource(ctx.manager);
+	        if (key == null || ctx.resource != TransactionSynchronizationManager.getResource(key)) {
+	            throw requestViolation("current manual resource mismatch");
+	        }
+	    }
 	    validateOwner(getRealPlatformTransactionManager());
 	    ctx.completing = true;
+	    if (ctx.requestScope != null && TransactionSynchronizationManager.isSynchronizationActive()) {
+	        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+	            @Override
+	            public void afterCompletion(int status) {
+	                ctx.completionOutcome = status;
+	            }
+	        });
+	    }
 	    List<?> observers = completionObservers();
 	    try {
 	        if (commit) ctx.manager.commit(ctx.status);
@@ -394,6 +621,9 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	        includeCompletionFailures(ex, observers);
 	        throw ex;
 	    } finally {
+	        if (ctx.requestScope != null && ctx.completionOutcome != 0 && ctx.completionOutcome != 1) {
+	            contaminatedRequest.set(ctx.requestScope);
+	        }
 	        stack.pop();
 	        if (stack.isEmpty()) {
 	            transactionStack.remove();
