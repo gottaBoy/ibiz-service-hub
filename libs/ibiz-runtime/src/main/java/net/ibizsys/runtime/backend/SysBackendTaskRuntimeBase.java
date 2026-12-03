@@ -9,8 +9,8 @@ import net.ibizsys.runtime.ISystemRuntimeContext;
 import net.ibizsys.runtime.SystemModelRuntimeBase;
 import net.ibizsys.runtime.SystemRuntimeException;
 import net.ibizsys.runtime.security.IUserContext;
+import net.ibizsys.runtime.security.UserContext;
 import net.ibizsys.runtime.util.ActionSession;
-import net.ibizsys.runtime.util.ActionSessionBackup;
 import net.ibizsys.runtime.util.ActionSessionManager;
 import net.ibizsys.runtime.util.Errors;
 import net.ibizsys.runtime.util.ExceptionUtils;
@@ -108,41 +108,22 @@ public abstract class SysBackendTaskRuntimeBase extends SystemModelRuntimeBase i
 	}
 
 	protected Object execute(String strDynaInstId, String strParam, ProceedingJoinPoint joinPoint) throws Throwable {
-		ActionSession actionSession = ActionSessionManager.getCurrentSession();
-		boolean bOpenActionSession = (actionSession == null);
-		if (bOpenActionSession) {
-			actionSession = ActionSessionManager.openSession();
-			actionSession.setName(this.getName());
-			actionSession.setUserContext(this.getUserContext());
-		}
-
+		boolean rootScope = ActionSessionManager.getCurrentSession() == null;
+		IUserContext previousUserContext = UserContext.getCurrent();
 		try {
-			// 备份会话的动态实例运行时
-			ActionSessionBackup backup = actionSession.backup();
-			actionSession.setSessionId(KeyValueUtils.genGuidEx());
-
-			actionSession.setDefaultDynaInstId(strDynaInstId);
-
-			Object objRet = this.onExecute(strDynaInstId, strParam, joinPoint);
-
-			// 恢复会话的动态实例运行时
-			actionSession.restore(backup);
-
-			if (bOpenActionSession) {
-				ActionSessionManager.closeSession(true);
-			}
-
-			return objRet;
-
-		} catch (Throwable ex) {
-			ex = ExceptionUtils.unwrapThrowable(ex);
-			actionSession.setDynaInstRuntime(null);
-			actionSession.setChildDynaInstRuntime(null);
-			if (bOpenActionSession) {
-				ActionSessionManager.closeSession(false);
-			}
-
-			throw ex;
+			return ActionSessionManager.executeSession(this.getName(), args -> {
+				ActionSession actionSession = ActionSessionManager.getCurrentSessionMust();
+				if (rootScope) actionSession.setUserContext(this.getUserContext());
+				actionSession.setSessionId(KeyValueUtils.genGuidEx());
+				actionSession.setDefaultDynaInstId(strDynaInstId);
+				try {
+					return this.onExecute(strDynaInstId, strParam, joinPoint);
+				} catch (Throwable ex) {
+					throw ExceptionUtils.unwrapThrowable(ex);
+				}
+			}, null);
+		} finally {
+			UserContext.setCurrent(previousUserContext);
 		}
 	}
 

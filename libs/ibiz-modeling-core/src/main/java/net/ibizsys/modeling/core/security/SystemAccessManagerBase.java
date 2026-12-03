@@ -786,6 +786,11 @@ implements ISystemAccessManager {
     }
 
     public static void setDefaultDCId(String strDCId) {
-        defaultDCIdThreadLocal.set(strDCId);
+        if (strDCId == null) defaultDCIdThreadLocal.remove();
+        else defaultDCIdThreadLocal.set(strDCId);
+    }
+
+    public static String getDefaultDCIdOverride() {
+        return defaultDCIdThreadLocal.get();
     }
 }

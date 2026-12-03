@@ -1,5 +1,7 @@
 package net.ibizsys.runtime.util;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.concurrent.TimeUnit;
 
 import org.springframework.util.LinkedMultiValueMap;
@@ -21,6 +23,21 @@ public class ActionSessionManager {
 	private static final org.apache.commons.logging.Log log = org.apache.commons.logging.LogFactory.getLog(ActionSessionManager.class);
 
 	private static ThreadLocal<ActionSession> actionSession = new ThreadLocal<ActionSession>();
+
+	private static final ThreadLocal<Deque<NestedSession>> nestedSessions = new ThreadLocal<Deque<NestedSession>>();
+
+	private static final ThreadLocal<Deque<ActionSession>> closingSessions = new ThreadLocal<Deque<ActionSession>>();
+
+	private static final class NestedSession {
+		final ActionSession parent;
+		final ActionSession child;
+		boolean closing;
+
+		NestedSession(ActionSession parent, ActionSession child) {
+			this.parent = parent;
+			this.child = child;
+		}
+	}
 
 	private static ThreadLocal<StringBuilder> actionInfoBuilder = new ThreadLocal<StringBuilder>();
 
@@ -181,6 +198,194 @@ public class ActionSessionManager {
 		return currentSession;
 	}
 
+	/**
+	 * Open an explicit session scope without changing transaction propagation.
+	 * Parameters, permission caches and bypass flags are never inherited.
+	 */
+	static public ActionSession openNestedSession(String strName) {
+		ActionSession parent = getCurrentSessionMust();
+		Deque<ActionSession> closing = closingSessions.get();
+		if (closing != null) {
+			for (ActionSession session : closing) {
+				if (session == parent) {
+					throw new IllegalStateException("Cannot open a nested session from a closing callback");
+				}
+			}
+		}
+		Deque<NestedSession> sessions = nestedSessions.get();
+		if (sessions != null && sessions.peek().closing) {
+			throw new IllegalStateException("Cannot open a nested session from a closing callback");
+		}
+		ActionSession child = new ActionSession(parent);
+		child.setName(strName);
+		if (sessions == null) {
+			sessions = new ArrayDeque<NestedSession>();
+			nestedSessions.set(sessions);
+		}
+		sessions.push(new NestedSession(parent, child));
+		actionSession.set(child);
+		return child;
+	}
+
+	/**
+	 * Close only the current child owned by this thread. Parent callbacks remain
+	 * with their parent; this method does not commit a database transaction.
+	 */
+	static public void closeNestedSession(ActionSession child, boolean bCommit) {
+		Deque<NestedSession> sessions = nestedSessions.get();
+		NestedSession scope = sessions == null ? null : sessions.peek();
+		if (scope == null || scope.child != child || actionSession.get() != child) {
+			throw new IllegalStateException("Nested sessions must close in order on their owning thread");
+		}
+		if (scope.closing) {
+			throw new IllegalStateException("Nested session close callback cannot close its own session");
+		}
+		scope.closing = true;
+		try {
+			if (bCommit) {
+				for (NestedSession ancestor : sessions) {
+					if (ancestor.parent.isInTransaction()) {
+						// Keep the immediate parent responsible for rollback or forwarding.
+						child.deferFutureActionsTo(scope.parent);
+						break;
+					}
+				}
+			}
+			child.close(bCommit);
+		} finally {
+			sessions.pop();
+			if (sessions.isEmpty()) {
+				nestedSessions.remove();
+			}
+			actionSession.set(scope.parent);
+		}
+	}
+
+	/**
+	 * Execute an isolated session scope. The caller continues to own any
+	 * surrounding database transaction and the request's other thread holders.
+	 */
+	static public Object executeNestedSession(String strName, IAction iAction, Object[] args) throws Throwable {
+		ActionSession child = openNestedSession(strName);
+		Throwable failure = null;
+		try {
+			return iAction.execute(args);
+		} catch (Throwable ex) {
+			failure = ex;
+			throw ex;
+		} finally {
+			Deque<NestedSession> sessions = nestedSessions.get();
+			boolean owned = false;
+			if (sessions != null) {
+				for (NestedSession scope : sessions) {
+					if (scope.child == child) {
+						owned = true;
+						break;
+					}
+				}
+			}
+			if (owned) {
+				Throwable closeFailure = null;
+				if (sessions.peek().child != child) {
+					closeFailure = new IllegalStateException("Nested action left a child session open");
+				}
+				while (nestedSessions.get() != null) {
+					ActionSession current = nestedSessions.get().peek().child;
+					try {
+						closeNestedSession(current, current == child && failure == null && closeFailure == null);
+					} catch (Throwable ex) {
+						if (closeFailure == null) closeFailure = ex;
+						else if (closeFailure != ex) closeFailure.addSuppressed(ex);
+					}
+					if (current == child) break;
+				}
+				if (closeFailure != null) {
+					if (failure == null) throw closeFailure;
+					if (failure != closeFailure) failure.addSuppressed(closeFailure);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Own a root scope, or an explicit child when invoked from another action.
+	 */
+	static public Object executeSession(String strName, IAction iAction, Object[] args) throws Throwable {
+		if (getCurrentSession() != null) {
+			return executeNestedSession(strName, iAction, args);
+		}
+		ActionSession root = openSession(strName);
+		Throwable failure = null;
+		try {
+			return iAction.execute(args);
+		} catch (Throwable ex) {
+			failure = ex;
+			throw ex;
+		} finally {
+			Deque<NestedSession> sessions = nestedSessions.get();
+			boolean owned = getCurrentSession() == root;
+			if (sessions != null) {
+				for (NestedSession scope : sessions) {
+					if (scope.parent == root) owned = true;
+				}
+			}
+			if (owned) {
+				Throwable closeFailure = null;
+				if (getCurrentSession() != root) {
+					closeFailure = new IllegalStateException("Action left a child session open");
+				}
+				while (getCurrentSession() != root && nestedSessions.get() != null) {
+					try {
+						closeNestedSession(getCurrentSession(), false);
+					} catch (Throwable ex) {
+						if (closeFailure == null) closeFailure = ex;
+						else if (closeFailure != ex) closeFailure.addSuppressed(ex);
+					}
+				}
+				if (getCurrentSession() == root) {
+					try {
+						closeSession(failure == null && closeFailure == null);
+					} catch (Throwable ex) {
+						if (closeFailure == null) closeFailure = ex;
+						else if (closeFailure != ex) closeFailure.addSuppressed(ex);
+					}
+				}
+				if (closeFailure != null) {
+					if (failure == null) throw closeFailure;
+					if (failure != closeFailure) failure.addSuppressed(closeFailure);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Roll back leaked request scopes and discard response state before this
+	 * worker can serve another request. Cleanup must not mask a request failure.
+	 */
+	static public void clearThreadState() {
+		try {
+			while (getCurrentSession() != null) {
+				ActionSession current = getCurrentSession();
+				Deque<NestedSession> scopes = nestedSessions.get();
+				ActionSession parent = scopes != null && scopes.peek().child == current
+						? scopes.peek().parent : null;
+				try {
+					closeSession(false);
+				} catch (Throwable ex) {
+					log.warn("Unable to roll back a leaked action session", ex);
+				}
+				if (getCurrentSession() != parent) break;
+			}
+		} finally {
+			actionSession.remove();
+			nestedSessions.remove();
+			closingSessions.remove();
+			actionInfoBuilder.remove();
+			headers.remove();
+			downloadFile.remove();
+		}
+	}
+
 	// /**
 	// * 打开新会话
 	// * @strName 会话名称
@@ -220,9 +425,22 @@ public class ActionSessionManager {
 	static public void closeSession(boolean bCommit) {
 		ActionSession currentSession = actionSession.get();
 		if (currentSession != null) {
+			Deque<NestedSession> sessions = nestedSessions.get();
+			if (sessions != null && sessions.peek().child == currentSession) {
+				closeNestedSession(currentSession, bCommit);
+				return;
+			}
+			Deque<ActionSession> closing = closingSessions.get();
+			if (closing == null) {
+				closing = new ArrayDeque<ActionSession>();
+				closingSessions.set(closing);
+			}
+			closing.push(currentSession);
 			try {
 				currentSession.close(bCommit);
 			} finally {
+				closing.pop();
+				if (closing.isEmpty()) closingSessions.remove();
 				// Keep a replacement session opened by a close callback.
 				if (actionSession.get() == currentSession) {
 					actionSession.remove();

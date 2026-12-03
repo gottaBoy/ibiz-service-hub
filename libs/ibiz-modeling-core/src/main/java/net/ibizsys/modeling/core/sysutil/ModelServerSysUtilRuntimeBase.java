@@ -342,21 +342,16 @@ implements IModelServerSysUtilRuntime {
 
     @Override
     public Object executeDevCallback(String strPSDevSlnId, String strPSDevSlnSysId, String strSystemTag, String strRunMode, Map<String, Object> params) {
-        boolean bOpenSession = false;
-        boolean bCommitSession = false;
+        String previousDCId = SystemAccessManager.getDefaultDCIdOverride();
+        IUserContext previousUserContext = UserContext.getCurrent();
         try {
-            if (ActionSessionManager.getCurrentSession() == null) {
-                ActionSessionManager.openSession();
-                bOpenSession = true;
-            }
-            SystemAccessManager.setDefaultDCId(null);
-            String strQueryParam = params != null ? WebClientBase.getUrlParams(params, (boolean)true) : "";
-            this.getSystemRuntime().log(20000, LOGCAT_DEVCALLBACK, String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03[/%1$s/%2$s/%3$s/%4$s/token?%5$s]", strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, strQueryParam), null);
-            this.iSysCloudLogUtilRuntime.sendConsoleMessage(strPSDevSlnSysId, CONSOLESENDER_CENTRAL, true, 20000, LOGCAT_DEVCALLBACK, String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03[/%1$s/%2$s/%3$s/%4$s/token?%5$s]", strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, strQueryParam));
-            Object objRet = this.onExecuteDevCallback(strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, params);
-            bCommitSession = true;
-            Object object = objRet;
-            return object;
+            return ActionSessionManager.executeSession(LOGCAT_DEVCALLBACK, args -> {
+                SystemAccessManager.setDefaultDCId(null);
+                String strQueryParam = params != null ? WebClientBase.getUrlParams(params, (boolean)true) : "";
+                this.getSystemRuntime().log(20000, LOGCAT_DEVCALLBACK, String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03[/%1$s/%2$s/%3$s/%4$s/token?%5$s]", strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, strQueryParam), null);
+                this.iSysCloudLogUtilRuntime.sendConsoleMessage(strPSDevSlnSysId, CONSOLESENDER_CENTRAL, true, 20000, LOGCAT_DEVCALLBACK, String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03[/%1$s/%2$s/%3$s/%4$s/token?%5$s]", strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, strQueryParam));
+                return this.onExecuteDevCallback(strPSDevSlnId, strPSDevSlnSysId, strSystemTag, strRunMode, params);
+            }, null);
         }
         catch (Throwable ex) {
             log.error((Object)String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03\u53d1\u751f\u5f02\u5e38\uff0c%1$s", ex.getMessage()), ex);
@@ -364,10 +359,8 @@ implements IModelServerSysUtilRuntime {
             this.iSysCloudLogUtilRuntime.sendConsoleMessage(strPSDevSlnSysId, CONSOLESENDER_CENTRAL, true, 40000, LOGCAT_DEVCALLBACK, String.format("\u6267\u884c\u5f00\u53d1\u56de\u8c03\u53d1\u751f\u5f02\u5e38\uff0c%1$s", ex.getMessage()));
         }
         finally {
-            SystemAccessManager.setDefaultDCId(null);
-            if (bOpenSession) {
-                ActionSessionManager.closeSession((boolean)bCommitSession);
-            }
+            SystemAccessManager.setDefaultDCId(previousDCId);
+            UserContext.setCurrent(previousUserContext);
         }
         return null;
     }
@@ -417,6 +410,7 @@ implements IModelServerSysUtilRuntime {
             dcEmployee.setPersonName("\u5185\u7f6e\u7528\u6237");
             dcEmployee.setSrfdcid(strPSDevCenterId);
             EmployeeContext employeeContext = new EmployeeContext(dcEmployee, null, null);
+            IUserContext previousUserContext = UserContext.getCurrent();
             UserContext.setCurrent((IUserContext)employeeContext);
             try {
                 PSDevSlnPipelineDTO psDevSlnPipelineDTO = (PSDevSlnPipelineDTO)this.iPSDevSlnPipelineService.get(strPSDevSlnPipelineId);
@@ -460,7 +454,7 @@ implements IModelServerSysUtilRuntime {
                 }
             }
             finally {
-                UserContext.setCurrent(null);
+                UserContext.setCurrent(previousUserContext);
             }
         }
         ArrayList<PSDCMSPlatformDTO> psDCMSPlatformList = new ArrayList<PSDCMSPlatformDTO>();
@@ -573,17 +567,43 @@ implements IModelServerSysUtilRuntime {
         }
         final String strPSDCMSPlatformNodeId2 = strPSDCMSPlatformNodeId;
         final String strPSDevCenterId2 = strPSDevCenterId;
-        this.getSystemRuntime().threadRun(new Runnable(){
+        ActionSessionManager.getCurrentSessionMust().registerFutureAction(new ASFutureActionBase(){
 
             @Override
-            public void run() {
-                ModelServerSysUtilRuntimeBase.this.doDevCallbackReal(strPSDevCenterId2, strPSDevSlnId, strPSDevSlnSysId, strPSDCMSPlatformNodeId2, callbackUrlList);
+            public void commit() {
+                ModelServerSysUtilRuntimeBase.this.getSystemRuntime().threadRun(new Runnable(){
+
+                    @Override
+                    public void run() {
+                        ModelServerSysUtilRuntimeBase.this.doDevCallbackReal(strPSDevCenterId2, strPSDevSlnId, strPSDevSlnSysId, strPSDCMSPlatformNodeId2, callbackUrlList);
+                    }
+                });
             }
         });
         return null;
     }
 
     protected void doDevCallbackReal(String strPSDevCenterId, String strPSDevSlnId, String strPSDevSlnSysId, String strPSDCMSPlatformNodeId, Set<String> callbackUrlList) {
+        String previousDCId = SystemAccessManager.getDefaultDCIdOverride();
+        IUserContext previousUserContext = UserContext.getCurrent();
+        try {
+            ActionSessionManager.executeSession(LOGCAT_DEVCALLBACK, args -> {
+                SystemAccessManager.setDefaultDCId(strPSDevCenterId);
+                this.doDevCallbackRealInSession(strPSDevCenterId, strPSDevSlnId, strPSDevSlnSysId, strPSDCMSPlatformNodeId, callbackUrlList);
+                return null;
+            }, null);
+        }
+        catch (Throwable ex) {
+            log.error((Object)String.format("Development callback worker failed, %1$s", ex.getMessage()), ex);
+        }
+        finally {
+            SystemAccessManager.setDefaultDCId(previousDCId);
+            UserContext.setCurrent(previousUserContext);
+        }
+    }
+
+    private void doDevCallbackRealInSession(String strPSDevCenterId, String strPSDevSlnId, String strPSDevSlnSysId, String strPSDCMSPlatformNodeId, Set<String> callbackUrlList) throws Throwable {
+        Throwable failure = null;
         LinkedHashMap<String, String> queries = new LinkedHashMap<String, String>();
         if (StringUtils.hasLength((String)strPSDCMSPlatformNodeId)) {
             queries.put(DEVSYSTEMACTIONPARAM_THREADMODE, "false");
@@ -594,6 +614,8 @@ implements IModelServerSysUtilRuntime {
                 this.getSystemRuntime().getDefaultWebClient().get(strUrl, null, null, queries, String.class, null);
             }
             catch (Throwable ex) {
+                if (failure == null) failure = ex;
+                else if (failure != ex) failure.addSuppressed(ex);
                 log.error((Object)String.format("\u8c03\u7528Cloud\u5e73\u53f0\u5f00\u53d1\u56de\u8c03[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", strUrl, ex.getMessage()), ex);
                 this.getSystemRuntime().log(40000, LOGCAT_DEVCALLBACK, String.format("\u8c03\u7528Cloud\u5e73\u53f0\u5f00\u53d1\u56de\u8c03[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", strUrl, ex.getMessage()), (Object)ex);
                 this.iSysCloudLogUtilRuntime.sendConsoleMessage(strPSDevSlnSysId, CONSOLESENDER_CENTRAL, true, 40000, LOGCAT_DEVCALLBACK, String.format("\u8c03\u7528Cloud\u5e73\u53f0\u5f00\u53d1\u56de\u8c03[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", strUrl, ex.getMessage()));
@@ -610,6 +632,8 @@ implements IModelServerSysUtilRuntime {
                 this.iPSDCMSPlatformNodeService.restart(iEntityDTO);
             }
             catch (Throwable ex) {
+                if (failure == null) failure = ex;
+                else if (failure != ex) failure.addSuppressed(ex);
                 if (iEntityDTO == null) {
                     log.error((Object)String.format("\u91cd\u542fCloud\u5e73\u53f0\u670d\u52a1[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", strPSDCMSPlatformNodeId, ex.getMessage()), ex);
                     this.getSystemRuntime().log(40000, LOGCAT_DEVCALLBACK, String.format("\u91cd\u542fCloud\u5e73\u53f0\u670d\u52a1[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", strPSDCMSPlatformNodeId, ex.getMessage()), (Object)ex);
@@ -620,10 +644,8 @@ implements IModelServerSysUtilRuntime {
                     this.iSysCloudLogUtilRuntime.sendConsoleMessage(strPSDevSlnSysId, CONSOLESENDER_CENTRAL, true, 40000, LOGCAT_DEVCALLBACK, String.format("\u91cd\u542fCloud\u5e73\u53f0\u670d\u52a1[%1$s]\u53d1\u751f\u5f02\u5e38\uff0c%2$s", iEntityDTO.get("PSDCMSPLATFORMNODENAME"), ex.getMessage()));
                 }
             }
-            finally {
-                SystemAccessManager.setDefaultDCId(null);
-            }
         }
+        if (failure != null) throw failure;
     }
 
     static {
