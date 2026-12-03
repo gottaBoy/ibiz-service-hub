@@ -817,6 +817,7 @@ public class ActionSession {
 	public void registerFutureAction(IASFutureAction iASFutureAction, boolean bRemoveIf) {
 		
 		Assert.notNull(iASFutureAction,"传入操作会话后续行为无效");
+		IASFutureAction boundFuture = bindPhysicalFuture(iASFutureAction);
 		
 		if(this.asFutureActionList == null) {
 			this.asFutureActionList = new ArrayList<IASFutureAction>();
@@ -825,12 +826,58 @@ public class ActionSession {
 			for(IASFutureAction lastASFutureAction : this.asFutureActionList) {
 				if(iASFutureAction.getId().equals(lastASFutureAction.getId())) {
 					this.asFutureActionList.remove(lastASFutureAction);
+					if (lastASFutureAction instanceof PhysicalFuture) ((PhysicalFuture)lastASFutureAction).cancel();
 					break;
 				}
 			}
 		}
 		
-		this.asFutureActionList.add(iASFutureAction);
+		this.asFutureActionList.add(boundFuture);
+	}
+
+	private IASFutureAction bindPhysicalFuture(IASFutureAction future) {
+		ITransactionalUtil transactions = ActionSessionManager.getTransactionalUtil();
+		if (transactions == null || future instanceof PhysicalFuture) return future;
+		java.lang.reflect.Method hook = ReflectionUtils.findMethod(
+				transactions.getClass(), "isExternallyCompletedTransaction");
+		if (hook == null || !Boolean.TRUE.equals(ReflectionUtils.invokeMethod(hook, transactions))) return future;
+		PhysicalFuture bound = new PhysicalFuture(future);
+		if (!registerPhysicalCompletion(bound::complete)) {
+			throw new IllegalStateException("A03: external transaction has no physical completion observer");
+		}
+		return bound;
+	}
+
+	private static final class PhysicalFuture implements IASFutureAction {
+		private final IASFutureAction action;
+		private boolean completed;
+
+		PhysicalFuture(IASFutureAction action) {
+			this.action = action;
+		}
+
+		void complete(int status) {
+			if (this.completed) return;
+			this.completed = true;
+			if (status == 0) this.action.commit();
+			else if (status == 1) this.action.rollback();
+		}
+
+		void cancel() {
+			this.completed = true;
+		}
+
+		@Override
+		public String getId() { return this.action.getId(); }
+
+		@Override
+		public Object getTag() { return this.action.getTag(); }
+
+		@Override
+		public void commit() { }
+
+		@Override
+		public void rollback() { complete(1); }
 	}
 
 	void deferFutureActionsTo(ActionSession parent) {
@@ -869,7 +916,9 @@ public class ActionSession {
 			return;
 		}
 		
-		for(IASFutureAction lastASFutureAction : this.asFutureActionList) {
+		java.util.List<IASFutureAction> pending = this.asFutureActionList;
+		this.asFutureActionList = null;
+		for(IASFutureAction lastASFutureAction : pending) {
 			if(bCommit) {
 				lastASFutureAction.commit();
 			}
@@ -878,7 +927,6 @@ public class ActionSession {
 			}
 		}
 		
-		this.asFutureActionList = null;
 	}
 	
 	/**
@@ -895,6 +943,7 @@ public class ActionSession {
 		for(IASFutureAction lastASFutureAction : this.asFutureActionList) {
 			if(strActionId.equals(lastASFutureAction.getId())) {
 				this.asFutureActionList.remove(lastASFutureAction);
+				if (lastASFutureAction instanceof PhysicalFuture) ((PhysicalFuture)lastASFutureAction).cancel();
 				break;
 			}
 		}
@@ -905,7 +954,94 @@ public class ActionSession {
 	 * @param bCommit
 	 */
 	public void close(boolean bCommit) {
+		if (bCommit && deferToPhysicalTransaction()) return;
 		executeFutureActions(bCommit);
+	}
+
+	private boolean deferToPhysicalTransaction() {
+		if (this.asFutureActionList == null || this.asFutureActionList.isEmpty()) return false;
+		java.util.List<IASFutureAction> pending = this.asFutureActionList;
+		if (!registerPhysicalCompletion(status -> {
+			for (IASFutureAction future : pending) {
+				if (status == 0) future.commit();
+				else if (status == 1) future.rollback();
+			}
+		})) return false;
+		this.asFutureActionList = null;
+		return true;
+	}
+
+	private static boolean registerPhysicalCompletion(java.util.function.IntConsumer complete) {
+		ClassLoader loader = ActionSession.class.getClassLoader();
+		String managerName = "org.springframework.transaction.support.TransactionSynchronizationManager";
+		if (!ClassUtils.isPresent(managerName, loader)) return false;
+		Class<?> manager = ClassUtils.resolveClassName(managerName, loader);
+		if (!Boolean.TRUE.equals(ReflectionUtils.invokeMethod(
+				ReflectionUtils.findMethod(manager, "isActualTransactionActive"), null))) return false;
+		if (!Boolean.TRUE.equals(ReflectionUtils.invokeMethod(
+				ReflectionUtils.findMethod(manager, "isSynchronizationActive"), null))) {
+			throw new IllegalStateException("A03: physical transaction completion requires Spring synchronization");
+		}
+		Class<?> synchronization = ClassUtils.resolveClassName(
+				"org.springframework.transaction.support.TransactionSynchronization", loader);
+		Object observer = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] { synchronization },
+				new PhysicalCompletion(complete));
+		ReflectionUtils.invokeMethod(
+				ReflectionUtils.findMethod(manager, "registerSynchronization", synchronization), null, observer);
+		return true;
+	}
+
+	private static final class PhysicalCompletion implements java.lang.reflect.InvocationHandler {
+		final java.util.function.IntConsumer action;
+		boolean completed;
+		Throwable failure;
+
+		PhysicalCompletion(java.util.function.IntConsumer action) {
+			this.action = action;
+		}
+
+		@Override
+		public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] arguments) throws Throwable {
+			switch (method.getName()) {
+			case "afterCommit":
+			case "afterCompletion":
+				if (this.completed) return null;
+				this.completed = true;
+				int status = "afterCommit".equals(method.getName()) ? 0 : (Integer)arguments[0];
+				if (status != 0 && status != 1) {
+					log.error("A03: unknown physical transaction outcome; future actions require reconciliation");
+				}
+				try {
+					this.action.accept(status);
+				} catch (Throwable ex) {
+					this.failure = ex;
+					throw ex;
+				}
+				return null;
+			case "getOrder": return Integer.MAX_VALUE;
+			case "equals": return proxy == arguments[0];
+			case "hashCode": return System.identityHashCode(proxy);
+			case "toString": return "ActionSession physical transaction completion";
+			default: return null;
+			}
+		}
+	}
+
+	/**
+	 * A physical owner can retain its synchronization snapshot to recover errors
+	 * that Spring logs instead of propagating from afterCompletion.
+	 */
+	public static java.util.List<Throwable> getPhysicalCompletionFailures(java.util.List<?> observers) {
+		java.util.List<Throwable> failures = new ArrayList<>();
+		for (Object observer : observers) {
+			if (!java.lang.reflect.Proxy.isProxyClass(observer.getClass())) continue;
+			java.lang.reflect.InvocationHandler handler = java.lang.reflect.Proxy.getInvocationHandler(observer);
+			if (handler instanceof PhysicalCompletion) {
+				Throwable failure = ((PhysicalCompletion)handler).failure;
+				if (failure != null && !failures.contains(failure)) failures.add(failure);
+			}
+		}
+		return failures;
 	}
 	
 	
@@ -1058,7 +1194,25 @@ public class ActionSession {
 		return this.execute(iDataEntityRuntime, iAction, args, nPropagation, ITransactionalUtil.ISOLATION_DEFAULT);
 	}
 
-	private static void observeTransactionCommit(boolean[] committed) {
+	private static final class SessionTransactionAction implements IAction {
+		private final IAction action;
+
+		SessionTransactionAction(IAction action) {
+			this.action = action;
+		}
+
+		@Override
+		public Object execute(Object[] args) throws Throwable {
+			return this.action.execute(args);
+		}
+	}
+
+	/** Distinguishes this wrapper's physical completion ownership from public utility calls. */
+	public static boolean isTransactionCompletionManaged(IAction action) {
+		return action instanceof SessionTransactionAction;
+	}
+
+	private static void observeTransactionOutcome(int[] outcome) {
 		// spring-tx is optional for ibiz-runtime; observe completion when it is available.
 		ClassLoader loader = ActionSession.class.getClassLoader();
 		String managerName = "org.springframework.transaction.support.TransactionSynchronizationManager";
@@ -1068,13 +1222,11 @@ public class ActionSession {
 				ReflectionUtils.findMethod(manager, "isSynchronizationActive"), null))) return;
 		Class<?> synchronization = ClassUtils.resolveClassName(
 				"org.springframework.transaction.support.TransactionSynchronization", loader);
-		Object committedStatus = ReflectionUtils.getField(
-				ReflectionUtils.findField(synchronization, "STATUS_COMMITTED"), null);
 		Object observer = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] { synchronization },
 				(proxy, method, arguments) -> {
 					switch (method.getName()) {
 					case "afterCompletion":
-						committed[0] = committedStatus.equals(arguments[0]);
+						outcome[0] = (Integer)arguments[0];
 						return null;
 					case "getOrder":
 						return Integer.MAX_VALUE;
@@ -1090,6 +1242,17 @@ public class ActionSession {
 				});
 		ReflectionUtils.invokeMethod(
 				ReflectionUtils.findMethod(manager, "registerSynchronization", synchronization), null, observer);
+	}
+
+	private void discardUnknownOutcomeFutures() {
+		java.util.List<IASFutureAction> pending = this.asFutureActionList;
+		this.asFutureActionList = null;
+		if (pending != null) {
+			for (IASFutureAction future : pending) {
+				if (future instanceof PhysicalFuture) ((PhysicalFuture)future).cancel();
+			}
+		}
+		log.error("A03: unknown physical transaction outcome; future actions require reconciliation");
 	}
 
 	/**
@@ -1124,6 +1287,14 @@ public class ActionSession {
 			}
 			
 			boolean bLastTran = this.isInTransaction();
+			int[] transactionOutcome = { -1 };
+			boolean[] actionReturned = { false };
+			IAction observedAction = new SessionTransactionAction(actionArgs -> {
+				observeTransactionOutcome(transactionOutcome);
+				Object result = iAction.execute(actionArgs);
+				actionReturned[0] = true;
+				return result;
+			});
 			IDataEntityRuntime lastDataEntityRuntime = this.getTransactionDataEntityRuntime();
 			if(iDataEntityRuntime == null ) {
 				iDataEntityRuntime = lastDataEntityRuntime;
@@ -1140,20 +1311,15 @@ public class ActionSession {
 				case ITransactionalUtil.PROPAGATION_MANDATORY:
 					this.setInTransaction(true);
 					this.setTransactionDataEntityRuntime(iDataEntityRuntime);
-					return iTransactionalUtil.mandatory(iAction, args, isolation);
+					return iTransactionalUtil.mandatory(observedAction, args, isolation);
 				case ITransactionalUtil.PROPAGATION_NEVER:
 					return iTransactionalUtil.never(iAction, args);
 				case ITransactionalUtil.PROPAGATION_NOT_SUPPORTED:
 					return iTransactionalUtil.not_supported(iAction, args, isolation);
 				case ITransactionalUtil.PROPAGATION_REQUIRED:
-					if(bLastTran) {
-						return iAction.execute(args);
-					}
-					else {
-						this.setInTransaction(true);
-						this.setTransactionDataEntityRuntime(iDataEntityRuntime);
-						return iTransactionalUtil.required(iAction, args, isolation);
-					}
+					this.setInTransaction(true);
+					this.setTransactionDataEntityRuntime(iDataEntityRuntime);
+					return iTransactionalUtil.required(observedAction, args, isolation);
 				case ITransactionalUtil.PROPAGATION_REQUIRES_NEW:
 					
 					java.util.List<IASFutureAction> lastASFutureActionList = this.asFutureActionList;
@@ -1162,16 +1328,20 @@ public class ActionSession {
 					this.setTransactionDataEntityRuntime(iDataEntityRuntime);
 					try {
 						Object objRet;
-						boolean[] committed = { false };
+						int[] outcome = { -1 };
+						boolean[] innerReturned = { false };
 						try {
-							objRet = iTransactionalUtil.required_new(actionArgs -> {
-								observeTransactionCommit(committed);
-								return iAction.execute(actionArgs);
-							}, args, isolation);
+							objRet = iTransactionalUtil.required_new(new SessionTransactionAction(actionArgs -> {
+								observeTransactionOutcome(outcome);
+								Object result = iAction.execute(actionArgs);
+								innerReturned[0] = true;
+								return result;
+							}), args, isolation);
 						} catch (Throwable ex) {
 							try {
 								// afterCommit can fail after the database has already committed.
-								this.executeFutureActions(committed[0]);
+								if (outcome[0] == 2 && innerReturned[0]) this.discardUnknownOutcomeFutures();
+								else this.executeFutureActions(outcome[0] == 0);
 							} catch (Throwable completionFailure) {
 								if (completionFailure != ex) ex.addSuppressed(completionFailure);
 							}
@@ -1192,7 +1362,14 @@ public class ActionSession {
 				}
 			}
 			catch(Throwable ex) {
-				//嵌套事务如果新开，后续要考虑是否向父传递异常（自己异常）
+				if (transactionOutcome[0] == 2 && actionReturned[0]) this.discardUnknownOutcomeFutures();
+				else if (transactionOutcome[0] == 0) {
+					try {
+						this.executeFutureActions(true);
+					} catch (Throwable completionFailure) {
+						if (completionFailure != ex) ex.addSuppressed(completionFailure);
+					}
+				}
 				throw ex;
 			}
 			finally {
