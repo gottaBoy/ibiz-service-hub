@@ -1,11 +1,16 @@
 package net.ibizsys.central.dataentity.logic;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.springframework.util.ObjectUtils;
+import org.springframework.util.ReflectionUtils;
 
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -43,7 +48,24 @@ public class DELogicSession implements IDELogicSession, Cloneable {
 	
 	private ArrayNode debugArrayNode = null;
 	
-	private int transactionCount = 0;  // 事务计数
+	private final Deque<ManualTransaction> transactions = new ArrayDeque<>();
+
+	private static final class ManualTransaction {
+		final ITransactionalUtil utility;
+		final Method tokenMethod;
+		final Object token;
+		final Thread thread = Thread.currentThread();
+
+		ManualTransaction(ITransactionalUtil utility, Method tokenMethod, Object token) {
+			this.utility = utility;
+			this.tokenMethod = tokenMethod;
+			this.token = token;
+		}
+
+		Object currentToken() {
+			return ReflectionUtils.invokeMethod(this.tokenMethod, this.utility);
+		}
+	}
 	
 	public static IDELogicSession getCurrent() {
 		return current.get();
@@ -319,43 +341,71 @@ public class DELogicSession implements IDELogicSession, Cloneable {
 	@Override
     public void beginTrans(int propagation) throws Throwable {
         ITransactionalUtil iTransactionalUtil = getTransactionalUtil();
+        if (!this.transactions.isEmpty() && this.transactions.peek().thread != Thread.currentThread()) {
+            throw new IllegalStateException("A03: logic transaction belongs to another thread");
+        }
+        Method tokenMethod = ReflectionUtils.findMethod(iTransactionalUtil.getClass(), "getCurrentManualTransactionToken");
+        if (tokenMethod == null || !Modifier.isPublic(tokenMethod.getModifiers())
+                || tokenMethod.getReturnType() != Object.class) {
+            throw new IllegalStateException("A03: logic manual transactions require an ownership-token utility");
+        }
         iTransactionalUtil.begin(propagation);
-        transactionCount++;
+        Object token = ReflectionUtils.invokeMethod(tokenMethod, iTransactionalUtil);
+        if (token == null) {
+            throw new IllegalStateException("A03: manual begin returned no ownership token");
+        }
+        this.transactions.push(new ManualTransaction(iTransactionalUtil, tokenMethod, token));
     }
 
     @Override
     public void commitTrans() throws Throwable {
-        if (transactionCount <= 0) {
-            throw new IllegalStateException("没有正在进行的事务");
-        }
-        ITransactionalUtil iTransactionalUtil = getTransactionalUtil();
-        iTransactionalUtil.commit();
-        transactionCount--;
+        this.completeTransaction(true);
     }
 
     @Override
     public void rollbackTrans() throws Throwable {
-        if (transactionCount <= 0) {
+        this.completeTransaction(false);
+    }
+
+    private void completeTransaction(boolean commit) throws Throwable {
+        ManualTransaction transaction = this.transactions.peek();
+        if (transaction == null) {
             throw new IllegalStateException("没有正在进行的事务");
         }
-        ITransactionalUtil iTransactionalUtil = getTransactionalUtil();
-        iTransactionalUtil.rollback();
-        transactionCount--;
+        if (transaction.thread != Thread.currentThread()) {
+            throw new IllegalStateException("A03: logic transaction belongs to another thread");
+        }
+        if (transaction.utility != getTransactionalUtil()) {
+            throw new IllegalStateException("A03: logic transaction utility mismatch");
+        }
+        if (transaction.currentToken() != transaction.token) {
+            throw new IllegalStateException("A03: logic transaction is not the current manual owner");
+        }
+        Throwable failure = null;
+        try {
+            if (commit) transaction.utility.commit();
+            else transaction.utility.rollback();
+        } catch (Throwable ex) {
+            failure = ex;
+        } finally {
+            try {
+                if (transaction.currentToken() != transaction.token) this.transactions.pop();
+            } catch (Throwable ex) {
+                if (failure == null) failure = ex;
+                else if (failure != ex) failure.addSuppressed(ex);
+            }
+        }
+        if (failure != null) throw failure;
     }
 
     @Override
     public void close(boolean commit) {
-        while (transactionCount > 0) {
+        while (!this.transactions.isEmpty()) {
             try {
-                ITransactionalUtil iTransactionalUtil = getTransactionalUtil();
-                if (commit) {
-                    iTransactionalUtil.commit();
-                } else {
-                    iTransactionalUtil.rollback();
-                }
-                transactionCount--;
+                if (commit) this.commitTrans();
+                else this.rollbackTrans();
             } catch (Throwable e) {
-                log.error("关闭会话时处理事务失败，剩余事务数：" + transactionCount, e);
+                log.error("关闭会话时处理事务失败，剩余事务数：" + this.transactions.size(), e);
                 break;
             }
         }

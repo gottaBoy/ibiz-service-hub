@@ -257,6 +257,13 @@ public class TransactionalUtil implements ITransactionalUtil, ApplicationContext
 	    return stack == null ? null : stack.peek();
 	}
 
+	/**
+	 * Opaque identity for same-thread manual ownership checks, not a physical outcome.
+	 */
+	public Object getCurrentManualTransactionToken() {
+	    return currentManual();
+	}
+
 	private void validateOwner(PlatformTransactionManager manager) {
 	    TransactionContext manual = currentManual();
 	    if (manual != null && (manual.manager != manager || manual.status.isCompleted() || manual.completing)) {
