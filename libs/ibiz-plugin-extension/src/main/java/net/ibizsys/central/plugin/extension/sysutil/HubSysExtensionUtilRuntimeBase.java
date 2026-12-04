@@ -1329,7 +1329,26 @@ public abstract class HubSysExtensionUtilRuntimeBase extends SysExtensionUtilRun
 			// 判断文件是否存在
 			File systemModelFile = new File(dynaModelFolder.getAbsolutePath() + File.separator + "PSSYSTEM.json");
 			if (!systemModelFile.exists()) {
-				ZipUtils.unzip(new File(ossFile.getLocalPath()), dynaModelFolder);
+				String strMD5Code = v2SystemVersion.getDigest();
+				if (!StringUtils.hasLength(strMD5Code)) {
+					throw new Exception(String.format("系统版本[%1$s]未指定模型文件摘要", v2SystemVersion.getName()));
+				}
+				// Validate and consume the same private copy, leaving the retained OSS input unchanged.
+				Path modelArchive = Files.createTempFile("model_", ".zip");
+				try {
+					try (FileInputStream source = new FileInputStream(ossFile.getLocalPath());
+							FileOutputStream snapshot = new FileOutputStream(modelArchive.toFile())) {
+						source.transferTo(snapshot);
+					}
+					try (FileInputStream fis = new FileInputStream(modelArchive.toFile())) {
+						if (!strMD5Code.equalsIgnoreCase(DigestUtils.md5DigestAsHex(fis))) {
+							throw new Exception(String.format("系统版本[%1$s]模型文件摘要不匹配", v2SystemVersion.getName()));
+						}
+					}
+					ZipUtils.unzip(modelArchive.toFile(), dynaModelFolder);
+				} finally {
+					Files.deleteIfExists(modelArchive);
+				}
 			}
 			
 			PSModelServiceImpl psModelServiceImpl = new PSModelServiceImpl();
