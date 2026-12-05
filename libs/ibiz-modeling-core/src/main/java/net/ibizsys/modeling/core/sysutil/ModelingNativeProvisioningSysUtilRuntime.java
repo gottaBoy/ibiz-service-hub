@@ -47,6 +47,175 @@ public class ModelingNativeProvisioningSysUtilRuntime extends SysUtilRuntimeBase
         return new LinkedHashMap<>(lastResult);
     }
 
+    /**
+     * Own native inputs only. This does not install data or authorize preparation.
+     */
+    public final synchronized Map<String, Object> observeCurrentInputs() {
+        try {
+            observationNeed(getConfigFolder() != null && getSystemRuntimeSetting() != null,
+                    "OBSERVATION_NOT_CONFIGURED");
+            String prefix = getConfigFolder() + ".";
+            observationNeed("true".equals(getSystemRuntimeSetting().getParam(
+                    prefix + "observation-enabled", (String) null)), "OBSERVATION_DISABLED");
+            String target = getSystemRuntimeSetting().getParam(prefix + "observation-system-id", (String) null);
+            String utility = getSystemRuntimeSetting().getParam(prefix + "observation-utility-id", (String) null);
+            observationNeed(target != null && target.equals(getSystemRuntime().getDeploySystemId())
+                    && getPSSysUtil() != null && utility != null && utility.equals(getPSSysUtil().getId())
+                    && getSystemRuntime().getSysUtilRuntime(utility, true) == this,
+                    "OBSERVATION_TARGET_OR_INITIALIZER_MISMATCH");
+            String configured = getSystemRuntimeSetting().getParam(prefix + "observation-identity", (String) null);
+            observationNeed(configured != null && configured.length() <= 4096, "OBSERVATION_IDENTITY_REQUIRED");
+            JsonNode identity;
+            try {
+                identity = JSON.readTree(configured);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+                throw observationFailure(getSystemRuntime(), "OBSERVATION_IDENTITY_FIELDS",
+                        net.ibizsys.runtime.util.Errors.ACCESSDENY, failure);
+            }
+            Set<String> keys = Set.of("tenantId", "nativeCenterId", "organizationId", "personId",
+                    "loginName", "uaaUserId", "deploymentSystemId");
+            observationNeed(identity != null && identity.isObject() && identity.size() == keys.size(),
+                    "OBSERVATION_IDENTITY_FIELDS");
+            java.util.Iterator<String> names = identity.fieldNames();
+            while (names.hasNext()) observationNeed(keys.contains(names.next()), "OBSERVATION_IDENTITY_FIELDS");
+            for (String key : keys) {
+                try {
+                    text(identity, key);
+                } catch (Exception failure) {
+                    throw observationFailure(getSystemRuntime(), "OBSERVATION_IDENTITY_FIELDS",
+                            net.ibizsys.runtime.util.Errors.ACCESSDENY, failure);
+                }
+            }
+            observationNeed(target.equals(text(identity, "deploymentSystemId")), "OBSERVATION_TARGET_MISMATCH");
+            verifyObservationSession(identity);
+            IAuthenticationUser authentication = AuthenticationUser.getCurrent();
+            IEmployeeContext employeeContext = EmployeeContext.getCurrent();
+            Map<String, Object> before = observationEmployee(identity);
+            Map<String, Object> namespace = observationNamespace(identity);
+            observationNeed(namespace.equals(observationNamespace(identity)), "OBSERVATION_NAMESPACE_DRIFT");
+            observationNeed(before.equals(observationEmployee(identity)), "OBSERVATION_EMPLOYEE_OR_ROLE_DRIFT");
+            verifyObservationSession(identity);
+            observationNeed(authentication == AuthenticationUser.getCurrent()
+                    && employeeContext == EmployeeContext.getCurrent(), "OBSERVATION_CONTEXT_CHANGED");
+            Map<String, Object> output = new LinkedHashMap<>();
+            output.put("schema", "modeling-native-own-input-snapshot-v1");
+            output.put("status", "OBSERVED_OWN_ABSENT_NAMESPACE");
+            output.put("observedAt", java.time.Instant.now().toString());
+            output.put("authentication", Map.of("personId", authentication.getPersonid(),
+                    "loginName", authentication.getLoginname(), "uaaUserId", authentication.getUserid()));
+            output.put("employee", Map.of("tenantId", employeeContext.getTenant(),
+                    "organizationId", employeeContext.getOrgid(), "personId", employeeContext.getUserid(),
+                    "uaaUserId", employeeContext.getUaauserid(), "deploymentSystemId", employeeContext.getSystemid()));
+            output.put("runtime", Map.of("deploymentSystemId", target, "nativeCenterId", text(identity, "nativeCenterId")));
+            output.put("upstreamEmployee", before.get("upstreamEmployee"));
+            output.put("namespace", namespace);
+            output.put("combinedPreservationSha256", before.get("combinedPreservationSha256"));
+            output.put("initializerId", utility);
+            output.put("completePreparationObservation", false);
+            output.put("nativeAcceptance", false);
+            observationNeed(JSON.writeValueAsBytes(output).length <= 16384, "OBSERVATION_OUTPUT_BOUND");
+            return output;
+        } catch (net.ibizsys.runtime.SystemRuntimeException failure) {
+            throw failure;
+        } catch (Throwable failure) {
+            throw observationFailure(getSystemRuntime(), "OBSERVATION_READ_FAILED",
+                    net.ibizsys.runtime.util.Errors.INTERNALERROR, failure);
+        }
+    }
+
+    private void verifyObservationSession(JsonNode identity) {
+        try {
+            verifySession(identity);
+        } catch (Exception failure) {
+            String code = failure.getMessage();
+            if (code == null || !code.matches("[A-Z_]+")) code = "OBSERVATION_INVALID_SESSION";
+            throw observationFailure(getSystemRuntime(), code, net.ibizsys.runtime.util.Errors.ACCESSDENY, failure);
+        }
+    }
+
+    private Map<String, Object> observationEmployee(JsonNode identity) throws Throwable {
+        String person = text(identity, "personId");
+        IDataEntityRuntime employees = getSystemRuntime().getDataEntityRuntime("SYS_EMP", false);
+        IDataEntityRuntime roles = getSystemRuntime().getDataEntityRuntime("SYS_USER_ROLE", false);
+        IEntityDTO employee = employees.get(person, true);
+        observationNeed(employee != null && person.equals(employee.getString("userid", null))
+                && text(identity, "loginName").equals(employee.getString("loginname", null))
+                && text(identity, "organizationId").equals(employee.getString("orgid", null)),
+                "UPSTREAM_NATIVE_EMPLOYEE_MISMATCH");
+        int linked = observationRows(employees, new SearchContextDTO().eq("reserver", person), 2).size();
+        observationNeed(linked == 0, "EXISTING_EMP_LINK_REQUIRES_SEPARATE_CLEANUP");
+        List<IEntityDTO> roleEntities = observationRows(roles, new SearchContextDTO().eq("userid", person), 1025);
+        observationNeed(roleEntities.size() <= 1024, "OBSERVATION_ROLE_BOUND");
+        java.util.TreeMap<String, Object> employeeRow = new java.util.TreeMap<>(employee.any());
+        byte[] employeeBytes = JSON.writeValueAsBytes(employeeRow);
+        observationNeed(employeeBytes.length <= 524288, "OBSERVATION_EMPLOYEE_BOUND");
+        List<String> roleRows = new java.util.ArrayList<>();
+        int roleBytes = 0;
+        for (IEntityDTO role : roleEntities) {
+            observationNeed(person.equals(role.getString("userid", null)), "OBSERVATION_FOREIGN_ROLE_ROW");
+            String row = JSON.writeValueAsString(new java.util.TreeMap<>(role.any()));
+            roleBytes += row.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            observationNeed(roleBytes <= 1048576, "OBSERVATION_ROLE_BOUND");
+            roleRows.add(row);
+        }
+        java.util.Collections.sort(roleRows);
+        Map<String, Object> upstream = new LinkedHashMap<>();
+        upstream.put("personId", person);
+        upstream.put("loginName", text(identity, "loginName"));
+        upstream.put("organizationId", text(identity, "organizationId"));
+        upstream.put("linkedEmployeeCount", linked);
+        upstream.put("employeeSha256", sha256(employeeBytes));
+        upstream.put("roleLinksSha256", sha256(JSON.writeValueAsBytes(roleRows)));
+        return Map.of("upstreamEmployee", upstream, "combinedPreservationSha256",
+                sha256(JSON.writeValueAsBytes(List.of(employeeRow, roleRows))));
+    }
+
+    private List<IEntityDTO> observationRows(IDataEntityRuntime runtime, SearchContextDTO query, int limit)
+            throws Throwable {
+        List<IEntityDTO> rows = runtime.select(query.limit(limit).count(false));
+        observationNeed(rows != null && rows.size() <= limit
+                && rows.stream().allMatch(java.util.Objects::nonNull), "OBSERVATION_ROW_BOUND");
+        return rows;
+    }
+
+    private Map<String, Object> observationNamespace(JsonNode identity) throws Throwable {
+        String center = text(identity, "nativeCenterId"), person = text(identity, "personId");
+        String login = mappedLogin(text(identity, "tenantId"), text(identity, "loginName"));
+        IDataEntityRuntime centers = getSystemRuntime().getDataEntityRuntime("PSDEVCENTER", false);
+        IDataEntityRuntime developers = getSystemRuntime().getDataEntityRuntime("PSDEVUSER", false);
+        IDataEntityRuntime objects = getSystemRuntime().getDataEntityRuntime("PSDEVUSEROBJ", false);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("centerId", center);
+        result.put("developerId", person);
+        result.put("mappedLogin", login);
+        result.put("centerRows", centers.get(center, true) == null ? 0 : 1);
+        result.put("developerRows", developers.get(person, true) == null ? 0 : 1);
+        result.put("inheritedObjectRows", objects.get(person, true) == null ? 0 : 1);
+        result.put("loginRows", observationRows(developers, new SearchContextDTO()
+                .eq("psdevcenterid", center).eq("loginname", login), 2).size());
+        for (String[] entry : new String[][] {{"solutionRows", "PSDEVSLN"}, {"rootRows", "PSDEVSLNSYS"}}) {
+            IDataEntityRuntime runtime = getSystemRuntime().getDataEntityRuntime(entry[1], false);
+            result.put(entry[0], observationRows(runtime, new SearchContextDTO().eq("psdevcenterid", center), 2).size());
+        }
+        for (String key : List.of("centerRows", "developerRows", "inheritedObjectRows",
+                "loginRows", "solutionRows", "rootRows"))
+            observationNeed(Integer.valueOf(0).equals(result.get(key)), "PREEXISTING_BINDING_REQUIRES_NATIVE_ADMIN");
+        return result;
+    }
+
+    private void observationNeed(boolean condition, String code) {
+        if (!condition) throw observationFailure(getSystemRuntime(), code,
+                net.ibizsys.runtime.util.Errors.ACCESSDENY, null);
+    }
+
+    static net.ibizsys.runtime.SystemRuntimeException observationFailure(net.ibizsys.central.ISystemRuntime runtime,
+            String code, int error, Throwable cause) {
+        String message = "zh".equals(org.springframework.context.i18n.LocaleContextHolder.getLocale().getLanguage())
+                ? "\u539f\u751f\u5efa\u6a21\u8eab\u4efd\u89c2\u5bdf\u672a\u5b8c\u6210"
+                : "Native Modeling identity observation did not complete";
+        return new net.ibizsys.runtime.SystemRuntimeException(runtime, code + ": " + message, error, cause);
+    }
+
     private static void require(boolean value, String code) throws Exception {
         if (!value) throw new Exception(code);
     }
