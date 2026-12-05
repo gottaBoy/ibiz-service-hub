@@ -1315,7 +1315,7 @@ public abstract class HubSysExtensionUtilRuntimeBase extends SysExtensionUtilRun
 				}
 			}
 
-			File dynaModelFolder = null;
+			File dynaModelFolder;
 //			String strFolder = KeyValueUtils.genUniqueId(strSystemId, strOSSFileId).toLowerCase();
 //			if (StringUtils.hasLength(this.getDynaModelPath())) {
 //				dynaModelFolder = new File(this.getDynaModelPath() + File.separator + strFolder.substring(0, 2) + File.separator + strFolder);
@@ -1325,72 +1325,74 @@ public abstract class HubSysExtensionUtilRuntimeBase extends SysExtensionUtilRun
 				dynaModelFolder = pathTempDirectory.toFile();
 			}
 
-			// 解压缩
-			// 判断文件是否存在
-			File systemModelFile = new File(dynaModelFolder.getAbsolutePath() + File.separator + "PSSYSTEM.json");
-			if (!systemModelFile.exists()) {
-				String strMD5Code = v2SystemVersion.getDigest();
-				if (!StringUtils.hasLength(strMD5Code)) {
-					throw new Exception(String.format("系统版本[%1$s]未指定模型文件摘要", v2SystemVersion.getName()));
-				}
-				// Validate and consume the same private copy, leaving the retained OSS input unchanged.
-				Path modelArchive = Files.createTempFile("model_", ".zip");
-				try {
-					try (FileInputStream source = new FileInputStream(ossFile.getLocalPath());
-							FileOutputStream snapshot = new FileOutputStream(modelArchive.toFile())) {
-						source.transferTo(snapshot);
-					}
-					try (FileInputStream fis = new FileInputStream(modelArchive.toFile())) {
-						if (!strMD5Code.equalsIgnoreCase(DigestUtils.md5DigestAsHex(fis))) {
-							throw new Exception(String.format("系统版本[%1$s]模型文件摘要不匹配", v2SystemVersion.getName()));
-						}
-					}
-					ZipUtils.unzip(modelArchive.toFile(), dynaModelFolder);
-				} finally {
-					Files.deleteIfExists(modelArchive);
-				}
-			}
-			
-			PSModelServiceImpl psModelServiceImpl = new PSModelServiceImpl();
-			psModelServiceImpl.setPSModelFolderPath(dynaModelFolder.getAbsolutePath());
-			
-			
-			
-			Map<String, V2DeploySystemDataSource> v2DeploySystemDataSourceMap = new LinkedHashMap<String, V2DeploySystemDataSource>();
-			List<V2DeploySystemDataSource> list = v2DeploySystem.getDataSources();
-			if(!ObjectUtils.isEmpty(list)) {
-				for(V2DeploySystemDataSource item : list) {
-					v2DeploySystemDataSourceMap.put(item.getName(), item);
-				}
-			}
-			
-			if(actionSession != null) {
-				actionSession.updateActionStep(String.format("正在更新服务系统[%1$s]信息", v2DeploySystem.getId()));
-			}
-			
-			//展开数据
 			V2DeploySystem v2DeploySystem2 = new V2DeploySystem();
 			v2DeploySystem2.setId(v2DeploySystem.getId());
 			v2DeploySystem2.setSystemVersionId(versionId);
-			
-			java.util.List<IPSSysDBScheme> psSysDBSchemeList = psModelServiceImpl.getPSSystem().getAllPSSysDBSchemes();
-			if(!ObjectUtils.isEmpty(psSysDBSchemeList)) {
-				if(list == null) {
-					list = new ArrayList<V2DeploySystemDataSource>();
-				}
-				for(IPSSysDBScheme iPSSysDBScheme : psSysDBSchemeList) {
-					String strTag = String.format("db.%1$s", PSModelUtils.calcUniqueTag(iPSSysDBScheme.getPSSysModelGroup(), iPSSysDBScheme.getDSLink()));
-					if(v2DeploySystemDataSourceMap.containsKey(strTag)) {
-						continue;
+			try (AutoCloseable modelCleanup = () -> FileUtils.deleteDirectory(dynaModelFolder)) {
+				// 解压缩
+				// 判断文件是否存在
+				File systemModelFile = new File(dynaModelFolder.getAbsolutePath() + File.separator + "PSSYSTEM.json");
+				if (!systemModelFile.exists()) {
+					String strMD5Code = v2SystemVersion.getDigest();
+					if (!StringUtils.hasLength(strMD5Code)) {
+						throw new Exception(String.format("系统版本[%1$s]未指定模型文件摘要", v2SystemVersion.getName()));
 					}
-					
-					V2DeploySystemDataSource item = new V2DeploySystemDataSource();
-					item.setName(strTag);
-					list.add(item);
+					// Validate and consume the same private copy, leaving the retained OSS input unchanged.
+					Path modelArchive = Files.createTempFile("model_", ".zip");
+					try (AutoCloseable archiveCleanup = () -> Files.deleteIfExists(modelArchive)) {
+						try (FileInputStream source = new FileInputStream(ossFile.getLocalPath());
+								FileOutputStream snapshot = new FileOutputStream(modelArchive.toFile())) {
+							source.transferTo(snapshot);
+						}
+						try (FileInputStream fis = new FileInputStream(modelArchive.toFile())) {
+							if (!strMD5Code.equalsIgnoreCase(DigestUtils.md5DigestAsHex(fis))) {
+								throw new Exception(String.format("系统版本[%1$s]模型文件摘要不匹配", v2SystemVersion.getName()));
+							}
+						}
+						ZipUtils.unzip(modelArchive.toFile(), dynaModelFolder);
+					}
 				}
-				v2DeploySystem2.setDataSources(list);
-			}	
 			
+				PSModelServiceImpl psModelServiceImpl = new PSModelServiceImpl();
+				psModelServiceImpl.setPSModelFolderPath(dynaModelFolder.getAbsolutePath());
+			
+			
+			
+				Map<String, V2DeploySystemDataSource> v2DeploySystemDataSourceMap = new LinkedHashMap<String, V2DeploySystemDataSource>();
+				List<V2DeploySystemDataSource> list = v2DeploySystem.getDataSources();
+				if(list != null) {
+					list = new ArrayList<V2DeploySystemDataSource>(list);
+				}
+				if(!ObjectUtils.isEmpty(list)) {
+					for(V2DeploySystemDataSource item : list) {
+						v2DeploySystemDataSourceMap.put(item.getName(), item);
+					}
+				}
+			
+				if(actionSession != null) {
+					actionSession.updateActionStep(String.format("正在更新服务系统[%1$s]信息", v2DeploySystem.getId()));
+				}
+				//展开数据
+				java.util.List<IPSSysDBScheme> psSysDBSchemeList = psModelServiceImpl.getPSSystem().getAllPSSysDBSchemes();
+				if(!ObjectUtils.isEmpty(psSysDBSchemeList)) {
+					if(list == null) {
+						list = new ArrayList<V2DeploySystemDataSource>();
+					}
+					for(IPSSysDBScheme iPSSysDBScheme : psSysDBSchemeList) {
+						String strTag = String.format("db.%1$s", PSModelUtils.calcUniqueTag(iPSSysDBScheme.getPSSysModelGroup(), iPSSysDBScheme.getDSLink()));
+						if(v2DeploySystemDataSourceMap.containsKey(strTag)) {
+							continue;
+						}
+					
+						V2DeploySystemDataSource item = new V2DeploySystemDataSource();
+						item.setName(strTag);
+						list.add(item);
+					}
+					v2DeploySystem2.setDataSources(list);
+				}
+			
+			}
+			// Complete fallible local preparation and cleanup before changing the remote version pointer.
 			v2DeploySystem = this.getCloudExtensionClient().updateDeploySystem(v2DeploySystem2.getId(), v2DeploySystem2);
 			
 		}
