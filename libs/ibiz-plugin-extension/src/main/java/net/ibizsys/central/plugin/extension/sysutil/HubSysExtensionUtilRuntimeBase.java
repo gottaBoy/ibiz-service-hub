@@ -1400,7 +1400,9 @@ public abstract class HubSysExtensionUtilRuntimeBase extends SysExtensionUtilRun
 		if(publishVer && v2SystemVersion!=null) {
 			this.doPublishDeploySystemVer(v2DeploySystem);
 		}
-		this.logEvent(LogLevels.INFO, String.format("服务系统[%1$s]应用版本[%2$s]成功", v2DeploySystem.getId(), v2SystemVersion.getName()), v2DeploySystem);
+		if(v2SystemVersion != null) {
+			this.logEvent(LogLevels.INFO, String.format("服务系统[%1$s]应用版本[%2$s]成功", v2DeploySystem.getId(), v2SystemVersion.getName()), v2DeploySystem);
+		}
 		return v2DeploySystem;
 	}
 

@@ -3,6 +3,7 @@ package net.ibizsys.central.plugin.extension.sysutil;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -30,6 +31,32 @@ import net.ibizsys.central.cloud.core.util.domain.V2SystemVersion;
 import net.ibizsys.runtime.sysutil.ISysFileUtilRuntime;
 
 public class HubSysExtensionVersionDigestTest {
+
+    @Test
+    public void applyingCurrentVersionReturnsExistingDeployWithoutMutationOrPublication() throws Throwable {
+        try (Fixture fixture = new Fixture()) {
+            Files.delete(fixture.archive);
+            V2DeploySystem result = fixture.runtime.apply("previous", true);
+            assertSame(fixture.runtime.deploy, result);
+            assertEquals("previous", result.getSystemVersionId());
+            assertTrue(fixture.runtime.events.isEmpty());
+            fixture.assertRetainedInputs();
+        }
+    }
+
+    @Test
+    public void absentVersionReturnsExistingDeployWithoutMutationOrPublication() throws Throwable {
+        for (String versionId : new String[] { null, "" }) {
+            try (Fixture fixture = new Fixture()) {
+                Files.delete(fixture.archive);
+                V2DeploySystem result = fixture.runtime.apply(versionId, true);
+                assertSame(fixture.runtime.deploy, result);
+                assertEquals("previous", result.getSystemVersionId());
+                assertTrue(fixture.runtime.events.isEmpty());
+                fixture.assertRetainedInputs();
+            }
+        }
+    }
 
     @Test
     public void matchingBuiltDigestAppliesAndPreservesRetainedInputs() throws Throwable {
@@ -243,7 +270,11 @@ public class HubSysExtensionVersionDigestTest {
         }
 
         V2DeploySystem apply(boolean publish) throws Throwable {
-            return onApplySystemVersion("owned-deploy", "next", publish);
+            return apply("next", publish);
+        }
+
+        V2DeploySystem apply(String versionId, boolean publish) throws Throwable {
+            return onApplySystemVersion("owned-deploy", versionId, publish);
         }
 
         @Override
